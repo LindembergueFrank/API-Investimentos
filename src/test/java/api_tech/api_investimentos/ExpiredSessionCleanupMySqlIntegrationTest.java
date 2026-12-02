@@ -1,6 +1,7 @@
 package api_tech.api_investimentos;
 
 import api_tech.api_investimentos.identity.application.ExpiredSessionCleanupService;
+import api_tech.api_investimentos.identity.application.ExpiredSessionRepository;
 import api_tech.api_investimentos.identity.application.AuthenticatedSession;
 import api_tech.api_investimentos.identity.application.AuthenticationService;
 import api_tech.api_investimentos.identity.application.InvalidRefreshTokenException;
@@ -9,6 +10,7 @@ import api_tech.api_investimentos.identity.application.RefreshTokenRepository;
 import api_tech.api_investimentos.identity.application.UserRepository;
 import api_tech.api_investimentos.identity.domain.RefreshToken;
 import api_tech.api_investimentos.identity.infrastructure.JpaRefreshTokenRepository;
+import api_tech.api_investimentos.identity.infrastructure.JpaExpiredSessionRepository;
 import api_tech.api_investimentos.identity.domain.User;
 import api_tech.api_investimentos.asset.application.AssetRepository;
 import api_tech.api_investimentos.asset.domain.Asset;
@@ -135,6 +137,9 @@ class ExpiredSessionCleanupMySqlIntegrationTest {
     @Autowired
     private FamilyReadGate familyReadGate;
 
+    @Autowired
+    private CleanupDeleteGate cleanupDeleteGate;
+
     @DynamicPropertySource
     static void configureMySql(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", MYSQL::getJdbcUrl);
@@ -193,6 +198,96 @@ class ExpiredSessionCleanupMySqlIntegrationTest {
             assertEquals(0, cleanupService.cleanupBatch());
         } finally {
             executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void shouldWaitForRefreshBeforeDeletingAnExpiredFamilyOnMySql() throws Exception {
+        var fixtureTransaction = new TransactionTemplate(transactionManager);
+        fixtureTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        var expiredToken = refreshTokenCodec.generate();
+        UUID familyId = UUID.randomUUID();
+        UUID ownerId = fixtureTransaction.execute(status -> {
+            UUID id = saveUser();
+            refreshTokenRepository.save(new RefreshToken(UUID.randomUUID(), id, familyId,
+                    expiredToken.hash(), NOW.minusSeconds(20 * 24 * 60 * 60L), NOW.minusSeconds(30 * 24 * 60 * 60L), null));
+            return id;
+        });
+
+        familyReadGate.arm(familyId, expiredToken.hash());
+        cleanupDeleteGate.arm(false);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<Optional<AuthenticatedSession>> refresh =
+                    executor.submit(() -> refreshIfAccepted(expiredToken.value()));
+            assertTrue(familyReadGate.awaitFamilyRead(10, TimeUnit.SECONDS),
+                    "Refresh must hold the owner and family locks before cleanup starts");
+
+            Future<Integer> cleanup = executor.submit(cleanupService::cleanupBatch);
+            assertTrue(cleanupDeleteGate.awaitDeleteStart(10, TimeUnit.SECONDS),
+                    "Cleanup must reach the family deletion while refresh holds its locks");
+            assertTrue(!cleanup.isDone(), "Cleanup must wait for refresh to release the token row");
+
+            familyReadGate.releaseFamilyRead();
+            assertTrue(refresh.get(15, TimeUnit.SECONDS).isEmpty(),
+                    "An expired token must not produce a descendant");
+            assertEquals(1, cleanup.get(15, TimeUnit.SECONDS));
+            assertEquals(0, familyTokenCount(familyId));
+            assertEquals(0, cleanupService.cleanupBatch(), "A repeated cleanup must be idempotent");
+        } finally {
+            familyReadGate.releaseFamilyRead();
+            cleanupDeleteGate.releaseDelete();
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(15, TimeUnit.SECONDS));
+            inCommittedTransaction(() -> {
+                deleteFixture("delete from RefreshToken t where t.familyId = :id", familyId);
+                deleteFixture("delete from User u where u.id = :id", ownerId);
+            });
+        }
+    }
+
+    @Test
+    void shouldWaitForExpiredFamilyCleanupBeforeRefreshingOnMySql() throws Exception {
+        var fixtureTransaction = new TransactionTemplate(transactionManager);
+        fixtureTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        var expiredToken = refreshTokenCodec.generate();
+        UUID familyId = UUID.randomUUID();
+        UUID ownerId = fixtureTransaction.execute(status -> {
+            UUID id = saveUser();
+            refreshTokenRepository.save(new RefreshToken(UUID.randomUUID(), id, familyId,
+                    expiredToken.hash(), NOW.minusSeconds(20 * 24 * 60 * 60L), NOW.minusSeconds(30 * 24 * 60 * 60L), null));
+            return id;
+        });
+
+        cleanupDeleteGate.arm(true);
+        familyReadGate.armForAttempt(familyId, expiredToken.hash());
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<Integer> cleanup = executor.submit(cleanupService::cleanupBatch);
+            assertTrue(cleanupDeleteGate.awaitDeleteComplete(10, TimeUnit.SECONDS),
+                    "Cleanup must delete the family while keeping its transaction open");
+
+            Future<Optional<AuthenticatedSession>> refresh =
+                    executor.submit(() -> refreshIfAccepted(expiredToken.value()));
+            assertTrue(familyReadGate.awaitFamilyReadAttempt(10, TimeUnit.SECONDS),
+                    "Refresh must attempt its locking family read while cleanup holds the deleted rows");
+            assertTrue(!refresh.isDone(), "Refresh must wait for cleanup to commit");
+
+            cleanupDeleteGate.releaseDelete();
+            assertEquals(1, cleanup.get(15, TimeUnit.SECONDS));
+            assertTrue(refresh.get(15, TimeUnit.SECONDS).isEmpty(),
+                    "Refresh must reject a family removed by cleanup without issuing a descendant");
+            assertEquals(0, familyTokenCount(familyId));
+            assertEquals(0, cleanupService.cleanupBatch(), "A repeated cleanup must be idempotent");
+        } finally {
+            familyReadGate.releaseFamilyRead();
+            cleanupDeleteGate.releaseDelete();
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(15, TimeUnit.SECONDS));
+            inCommittedTransaction(() -> {
+                deleteFixture("delete from RefreshToken t where t.familyId = :id", familyId);
+                deleteFixture("delete from User u where u.id = :id", ownerId);
+            });
         }
     }
 
@@ -603,6 +698,17 @@ class ExpiredSessionCleanupMySqlIntegrationTest {
         return jdbcTemplate.queryForObject("SELECT COUNT(*) FROM tb_refresh_token", Integer.class);
     }
 
+    private int familyTokenCount(UUID familyId) {
+        return fixtureTransaction().execute(
+                status -> refreshTokenRepository.findAllByFamilyId(familyId).size());
+    }
+
+    private TransactionTemplate fixtureTransaction() {
+        var transaction = new TransactionTemplate(transactionManager);
+        transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return transaction;
+    }
+
     private void inCommittedTransaction(Runnable work) {
         var transaction = new TransactionTemplate(transactionManager);
         transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -613,17 +719,35 @@ class ExpiredSessionCleanupMySqlIntegrationTest {
         private volatile UUID targetFamilyId;
         private volatile String targetTokenHash;
         private volatile CountDownLatch familyReadEntered = new CountDownLatch(0);
+        private volatile CountDownLatch familyReadAttempted = new CountDownLatch(0);
         private volatile CountDownLatch allowFamilyRead = new CountDownLatch(0);
         private volatile CountDownLatch tokenLookupCompleted = new CountDownLatch(0);
+        private volatile boolean pauseAfterFamilyRead;
         private final AtomicBoolean armed = new AtomicBoolean();
 
         void arm(UUID familyId, String tokenHash) {
+            arm(familyId, tokenHash, true);
+        }
+
+        void armForAttempt(UUID familyId, String tokenHash) {
+            arm(familyId, tokenHash, false);
+        }
+
+        private void arm(UUID familyId, String tokenHash, boolean pauseAfterFamilyRead) {
             targetFamilyId = familyId;
             targetTokenHash = tokenHash;
             familyReadEntered = new CountDownLatch(1);
+            familyReadAttempted = new CountDownLatch(1);
             allowFamilyRead = new CountDownLatch(1);
             tokenLookupCompleted = new CountDownLatch(1);
+            this.pauseAfterFamilyRead = pauseAfterFamilyRead;
             armed.set(true);
+        }
+
+        void beforeFamilyRead(UUID familyId) {
+            if (familyId.equals(targetFamilyId)) {
+                familyReadAttempted.countDown();
+            }
         }
 
         void afterFamilyRead(UUID familyId) {
@@ -631,6 +755,9 @@ class ExpiredSessionCleanupMySqlIntegrationTest {
                 return;
             }
             familyReadEntered.countDown();
+            if (!pauseAfterFamilyRead) {
+                return;
+            }
             try {
                 if (!allowFamilyRead.await(30, TimeUnit.SECONDS)) {
                     throw new IllegalStateException("Timed out waiting to release the family read gate");
@@ -651,6 +778,10 @@ class ExpiredSessionCleanupMySqlIntegrationTest {
             return familyReadEntered.await(timeout, unit);
         }
 
+        boolean awaitFamilyReadAttempt(long timeout, TimeUnit unit) throws InterruptedException {
+            return familyReadAttempted.await(timeout, unit);
+        }
+
         boolean awaitTokenLookup(long timeout, TimeUnit unit) throws InterruptedException {
             return tokenLookupCompleted.await(timeout, unit);
         }
@@ -660,12 +791,62 @@ class ExpiredSessionCleanupMySqlIntegrationTest {
         }
     }
 
+    static final class CleanupDeleteGate {
+        private volatile CountDownLatch deleteStarted = new CountDownLatch(0);
+        private volatile CountDownLatch deleteCompleted = new CountDownLatch(0);
+        private volatile CountDownLatch allowCommit = new CountDownLatch(0);
+        private volatile boolean pauseAfterDelete;
+
+        void arm(boolean pauseAfterDelete) {
+            deleteStarted = new CountDownLatch(1);
+            deleteCompleted = new CountDownLatch(1);
+            allowCommit = new CountDownLatch(1);
+            this.pauseAfterDelete = pauseAfterDelete;
+        }
+
+        void beforeDelete() {
+            deleteStarted.countDown();
+        }
+
+        void afterDelete() {
+            if (!pauseAfterDelete) {
+                return;
+            }
+            deleteCompleted.countDown();
+            try {
+                if (!allowCommit.await(30, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Timed out waiting to release the cleanup delete gate");
+                }
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while holding the cleanup delete gate", exception);
+            }
+        }
+
+        boolean awaitDeleteStart(long timeout, TimeUnit unit) throws InterruptedException {
+            return deleteStarted.await(timeout, unit);
+        }
+
+        boolean awaitDeleteComplete(long timeout, TimeUnit unit) throws InterruptedException {
+            return deleteCompleted.await(timeout, unit);
+        }
+
+        void releaseDelete() {
+            allowCommit.countDown();
+        }
+    }
+
     @TestConfiguration
     static class CoordinatedRepositoryConfig {
 
         @Bean
         FamilyReadGate familyReadGate() {
             return new FamilyReadGate();
+        }
+
+        @Bean
+        CleanupDeleteGate cleanupDeleteGate() {
+            return new CleanupDeleteGate();
         }
 
         @Bean
@@ -703,6 +884,7 @@ class ExpiredSessionCleanupMySqlIntegrationTest {
 
                 @Override
                 public List<RefreshToken> findAllByFamilyId(UUID familyId) {
+                    gate.beforeFamilyRead(familyId);
                     var tokens = delegate.findAllByFamilyId(familyId);
                     gate.afterFamilyRead(familyId);
                     return tokens;
@@ -710,10 +892,25 @@ class ExpiredSessionCleanupMySqlIntegrationTest {
 
                 @Override
                 public List<RefreshToken> findAllByFamilyIdForUpdate(UUID familyId) {
+                    gate.beforeFamilyRead(familyId);
                     var tokens = delegate.findAllByFamilyIdForUpdate(familyId);
                     gate.afterFamilyRead(familyId);
                     return tokens;
                 }
+            };
+        }
+
+        @Bean
+        @Primary
+        ExpiredSessionRepository coordinatedExpiredSessionRepository(
+                JpaExpiredSessionRepository delegate,
+                CleanupDeleteGate gate
+        ) {
+            return (cutoff, batchSize) -> {
+                gate.beforeDelete();
+                int deleted = delegate.deleteExpiredFamilies(cutoff, batchSize);
+                gate.afterDelete();
+                return deleted;
             };
         }
     }
